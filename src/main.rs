@@ -1,3 +1,5 @@
+mod embedding;
+
 use std::fs;
 
 #[derive(Debug)]
@@ -17,7 +19,8 @@ struct Chunk {
 const MIN_WORDS: usize = 300;
 const MAX_WORDS: usize = 500;
 
-fn main() {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = fs::read_to_string("data/moby_dick.txt")
         .expect("Failed to read Moby-Dick");
     let cleaned = remove_gutenberg_metadata(&text);
@@ -37,6 +40,18 @@ fn main() {
             chunk.text
         );
     }
+    let embedding = embedding::embed_text(
+        "How do sailors hunt whales?"
+    ).await?;
+
+    println!("Embedding dimensions: {}", embedding.len());
+
+    println!("First 10 values:");
+    for value in embedding.iter().take(10) {
+        println!("{}", value);
+    }
+
+    Ok(())
 }
 
 fn remove_gutenberg_metadata(text: &str) -> &str {

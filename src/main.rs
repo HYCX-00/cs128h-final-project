@@ -1,4 +1,5 @@
 mod embedding;
+mod chat;
 
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -86,6 +87,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()?;
+    let messages = vec![
+        chat::ChatMessage {
+            role: "system".to_string(),
+            content: "You are a fictional nineteenth-century whaling captain aboard the Pequod. Speak like an experienced sailor.".to_string(),
+        },
+        chat::ChatMessage {
+            role: "user".to_string(),
+            content: "Captain, how do sailors hunt whales?".to_string(),
+        },
+    ];
+
+    let answer = chat::generate(&client, &messages).await?;
+
+    println!("\nCaptain: {}", answer);
     let index = load_or_build_index(Path::new(INDEX_PATH), chunks, &client).await?;
 
     println!("\nQuestion: {DEMO_QUERY}");

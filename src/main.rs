@@ -72,6 +72,13 @@ const EMBEDDING_BATCH_SIZE: usize = 16;
 const DEMO_QUERY: &str = "How do sailors hunt whales?";
 const TOP_K: usize = 5;
 
+// Set to true to also print a plain, no-RAG answer for comparison.
+const SHOW_BASELINE: bool = false;
+// Where Ahab's voice is learned from: (chapter, words to skip, words to take).
+// Chapter 37 ("Sunset") is Ahab alone, thinking aloud. Chapter 36 ("The Quarter-Deck")
+// has his speech to the crew. Check the printed "Style sample" and adjust if it
+// does not sound like him.
+const STYLE_SOURCES: &[(usize, usize, usize)] = &[(37, 0, 170), (36, 200, 120)];
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string("data/moby_dick.txt")
@@ -83,7 +90,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     println!("Total paragraphs: {}", paragraphs.len());
     println!("Total chunks: {}", chunks.len());
-
+    // Two model calls now run back to back, so allow more time.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()?;
@@ -97,10 +104,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             content: "Captain, how do sailors hunt whales?".to_string(),
         },
     ];
-
-    let answer = chat::generate(&client, &messages).await?;
-
-    println!("\nCaptain: {}", answer);
+    
     let index = load_or_build_index(Path::new(INDEX_PATH), chunks, &client).await?;
 
     println!("\nQuestion: {DEMO_QUERY}");
@@ -130,7 +134,176 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // KNOWLEDGE: every one of the top-K chunks.
+    let knowledge = ranked_chunks
+        .iter()
+        .take(TOP_K)
+        .map(|(_, chunk)| {
+            format!(
+                "[Chapter {}, Chunk {}]\n{}",
+                chunk.chapter, chunk.id, chunk.text
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n\n");
+
+    // STEP 1: boil the passages down to plain, neutral facts. The writing step
+    // never sees Melville's wording of them, so it has nothing to copy.
+    let notes = distill_facts(&client, &knowledge, DEMO_QUERY).await?;
+    println!("\n--- Fact notes (step 1) ---\n{notes}");
+
+    // STYLE: excerpts of Ahab's own speech, cleaned of stage directions.
+    let style = ahab_voice_sample(&index);
+    if style.is_empty() {
+        return Err("Could not build a style sample. Check STYLE_SOURCES.".into());
+    }
+    println!("\n--- Style sample ---\n{style}");
+
+    // STEP 2: Ahab answers from the notes only.
+    let answer = write_as_ahab(&client, &notes, &style, DEMO_QUERY).await?;
+
+    println!("\n=== Ahab's RAG Response ===\n");
+    println!("{answer}");
+
+    println!("\n--- Retrieved Sources ---");
+    for (_, chunk) in ranked_chunks.iter().take(TOP_K) {
+        println!("Chapter {} | Chunk {}", chunk.chapter, chunk.id);
+    }
     Ok(())
+}
+
+
+/// Step 1: extract the facts the passages contain, with no narrative and no borrowed phrasing.
+async fn distill_facts(
+    client: &reqwest::Client,
+    passages: &str,
+    question: &str,
+) -> Result<String, Box<dyn Error>> {
+    let messages = vec![
+        chat::ChatMessage::system(
+            "You are a precise research assistant. You read passages from a novel and \
+             extract plain facts. You never narrate, never quote, and never copy the \
+             author's phrasing.",
+        ),
+        chat::ChatMessage::user(format!(
+            "QUESTION:\n{question}\n\n\
+             PASSAGES:\n{passages}\n\n\
+             List 6 to 10 facts from the passages that help answer the question.\n\
+             Rules:\n\
+             - One short, plain sentence per fact, as a bullet starting with \"- \".\n\
+             - Put every fact in your own modern, neutral words.\n\
+             - Prefer concrete details: equipment, crew roles, the order of steps, dangers.\n\
+             - Skip anything that does not help answer the question.\n\
+             - No quotes, no character names, no dialogue."
+        )),
+    ];
+
+    // Low temperature: this step should be faithful, not creative.
+    chat::generate(client, &messages, 0.2).await
+}
+
+/// Step 2: Ahab explains the facts in his own voice.
+async fn write_as_ahab(
+    client: &reqwest::Client,
+    notes: &str,
+    style: &str,
+    question: &str,
+) -> Result<String, Box<dyn Error>> {
+    let system = format!(
+        "You are Captain Ahab, master of the whaling ship Pequod: grim, commanding and \
+         scripture-haunted, with forty years of hunting whales behind you. A man on your \
+         quarter-deck has asked you a question, and you answer as Ahab would, with iron \
+         authority, fierce metaphors, and long rolling sentences full of Old Testament \
+         and Shakespearean cadence.\n\n\
+         VOICE REFERENCE (excerpts of Ahab's own speech and thought). They show HOW you \
+         speak and nothing else. Never reuse their sentences, their opening lines, or \
+         their subject matter:\n\n\
+         {style}\n\n\
+         RULES:\n\
+         - Answer the question that was asked, plainly and in order, using only the FACTS \
+         you are given. Every fact must come across accurately; invent no procedures.\n\
+         - Explain the practice in the present tense (\"we lower the boats...\"), speaking \
+         to the listener as \"you\". Do not recount one particular voyage or morning.\n\
+         - Put every fact in your own words; do not repeat the wording of the facts or of \
+         the voice reference.\n\
+         - You may allude to the white whale or your own obsession once, briefly. The \
+         answer must stay about how whales are hunted.\n\
+         - No stage directions, no parentheses, no headings, no lists, no quoted dialogue.\n\
+         - Three or four paragraphs, about 250 words."
+    );
+
+    let messages = vec![
+        chat::ChatMessage::system(system),
+        chat::ChatMessage::user(format!(
+            "FACTS:\n{notes}\n\nQUESTION:\n{question}\n\nAnswer as Captain Ahab."
+        )),
+    ];
+
+    // Higher temperature: this is the step that gives the answer its voice.
+    chat::generate(client, &messages, 0.85).await
+}
+
+/// Builds Ahab's voice sample from the chapters listed in STYLE_SOURCES.
+fn ahab_voice_sample(index: &EmbeddingIndex) -> String {
+    STYLE_SOURCES
+        .iter()
+        .map(|&(chapter, skip, take)| {
+            let raw = index
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.chapter == chapter)
+                .map(|chunk| chunk.text.as_str())
+                .collect::<Vec<&str>>()
+                .join(" ");
+            excerpt(&strip_stage_directions(&raw), skip, take)
+        })
+        .filter(|sample| !sample.is_empty())
+        .collect::<Vec<String>>()
+        .join("\n\n")
+}
+
+/// Removes Gutenberg-style stage directions like "(_Enter Ahab: Then, all._)"
+/// and the underscores used for italics.
+fn strip_stage_directions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find("(_") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("_)") {
+            Some(end) => rest = &rest[start + end + 2..],
+            None => {
+                // Unterminated marker: keep the remainder as it is.
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+
+    out.replace('_', "")
+}
+/// Takes roughly `take` words. The excerpt begins at a sentence start (the first one
+/// at or after `skip` words, or the very first word when `skip` is 0) and ends on a
+/// sentence end.
+fn excerpt(text: &str, skip: usize, take: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+
+    let start = if skip == 0 {
+        0
+    } else {
+        (skip..words.len())
+            .find(|&i| is_sentence_end(words[i - 1]))
+            .unwrap_or(0)
+    };
+    let limit = (start + take).min(words.len());
+    let end = (start + (take / 2).max(1)..=limit)
+        .rev()
+        .find(|&cut| is_sentence_end(words[cut - 1]))
+        .unwrap_or(limit);
+
+    words[start..end].join(" ")
 }
 
 async fn load_or_build_index(
